@@ -81,8 +81,8 @@ class MinecraftDriver:
         # Preserve the existing name so upgrades continue managing existing worlds in place.
         return f"ha-minecraft-{server_id}"
 
-    def image_for(self, item: dict[str, Any]) -> str:
-        return f"itzg/minecraft-server:{JAVA_TAGS.get(str(item.get('java_version', 'auto')), 'latest')}"
+    def entrypoint_for(self, item: dict[str, Any]) -> list[str]:
+        return ["python", "-m", "manager.runtime", "run", self.game_id]
 
     @staticmethod
     def _mod_loader(item: dict[str, Any]) -> str:
@@ -91,6 +91,7 @@ class MinecraftDriver:
 
     def environment_for(self, item: dict[str, Any], manager_settings: dict[str, Any]) -> dict[str, str]:
         env = {
+            "GSM_JAVA_VERSION": str(item.get("java_version", "auto")),
             "EULA": "TRUE",
             "TYPE": "PAPER" if str(item.get("server_type", "")).upper() == "BUKKIT" else str(item.get("server_type", "VANILLA")),
             "VERSION": str(item.get("minecraft_version", "LATEST")),
@@ -211,7 +212,12 @@ class MinecraftDriver:
         return None
 
     def send_console_command(self, container: Any, command: str) -> str:
-        result = container.exec_run(["rcon-cli", command], stdout=True, stderr=True, demux=False)
+        result = container.exec_run(
+            ["python", "-m", "manager.runtime", "console", self.game_id, command],
+            stdout=True,
+            stderr=True,
+            demux=False,
+        )
         output = result.output or b""
         return output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
 

@@ -64,8 +64,8 @@ class MinecraftBedrockDriver:
     def container_name(self, server_id: str) -> str:
         return f"ha-minecraft-bedrock-{server_id}"
 
-    def image_for(self, item: dict[str, Any]) -> str:
-        return "itzg/minecraft-bedrock-server:latest"
+    def entrypoint_for(self, item: dict[str, Any]) -> list[str]:
+        return ["python", "-m", "manager.runtime", "run", self.game_id]
 
     def environment_for(self, item: dict[str, Any], manager_settings: dict[str, Any]) -> dict[str, str]:
         udp_start = int(item.get("udp_port_start", 19140))
@@ -101,8 +101,12 @@ class MinecraftBedrockDriver:
         return bindings
 
     def send_console_command(self, container: Any, command: str) -> str:
-        # The upstream image provides send-command for its interactive stdin console.
-        result = container.exec_run(["send-command", command], stdout=True, stderr=True, demux=False)
+        result = container.exec_run(
+            ["python", "-m", "manager.runtime", "console", self.game_id, command],
+            stdout=True,
+            stderr=True,
+            demux=False,
+        )
         output = result.output or b""
         return output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
 

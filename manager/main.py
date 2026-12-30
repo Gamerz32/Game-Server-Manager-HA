@@ -527,6 +527,17 @@ def docker_self_data_source(client: docker.DockerClient, destination: str = "/sh
     raise RuntimeError(f"Home Assistant's persistent {destination} mount was not found in the Docker container details.")
 
 
+def ensure_manager_image(client: docker.DockerClient) -> str:
+    global MANAGER_IMAGE
+    own = docker_self_container(client)
+    own.reload()
+    image = str(own.attrs.get("Config", {}).get("Image") or "").strip()
+    if not image:
+        raise RuntimeError("Could not determine this Home Assistant app's Docker image.")
+    MANAGER_IMAGE = image
+    return image
+
+
 def ensure_minecraft_network(client: docker.DockerClient):
     global MINECRAFT_NETWORK_IP, MANAGER_IMAGE
     try:
@@ -556,6 +567,49 @@ def ensure_minecraft_network(client: docker.DockerClient):
     return network
 
 
+def migrate_unsupported_containers(client: docker.DockerClient) -> list[str]:
+    """Remove managed game containers still using external images (e.g. itzg/*) so they recreate on MANAGER_IMAGE."""
+    target_image = MANAGER_IMAGE or ensure_manager_image(client)
+    migrated: list[str] = []
+    for container in client.containers.list(all=True):
+        try:
+            container.reload()
+        except DockerException:
+            continue
+        labels = container.attrs.get("Config", {}).get("Labels") or {}
+        if labels.get(GATEWAY_LABEL) == "true":
+            continue
+        server_id = (
+            labels.get(f"{MANAGER_LABEL}.server_id")
+            if labels.get(MANAGER_LABEL) == "true"
+            else labels.get(f"{LEGACY_MINECRAFT_MANAGER_LABEL}.server_id")
+            if labels.get(LEGACY_MINECRAFT_MANAGER_LABEL) == "true"
+            else None
+        )
+        if not server_id:
+            continue
+        current_image = str(container.attrs.get("Config", {}).get("Image") or "").strip()
+        if current_image == target_image:
+            continue
+        LOG.info(
+            "Migrating managed game container %s from unsupported image %s to add-on image %s",
+            container.name,
+            current_image or "<unknown>",
+            target_image,
+        )
+        try:
+            if container.status == "paused":
+                container.unpause()
+                container.reload()
+            if container.status in {"running", "restarting"}:
+                container.stop(timeout=120)
+            container.remove(force=True)
+            migrated.append(str(server_id))
+        except DockerException:
+            LOG.exception("Could not migrate legacy container %s", container.name)
+    return migrated
+
+
 def ensure_server_network(container) -> None:
     if not MINECRAFT_NETWORK_IP:
         raise RuntimeError("The private Minecraft Docker network is not ready.")
@@ -567,19 +621,34 @@ def ensure_server_network(container) -> None:
     if MINECRAFT_NETWORK_NAME not in container.attrs.get("NetworkSettings", {}).get("Networks", {}):
         raise RuntimeError("Could not attach the Minecraft server to the private app network.")
 
-def host_server_data_dir(server_id: str) -> Path:
+
+def _resolve_host_data_source() -> Path:
     global HOST_DATA_SOURCE
-    try:
-        safe_server_id = str(uuid.UUID(server_id))
-    except (ValueError, TypeError, AttributeError) as err:
-        raise RuntimeError("Invalid server data path.") from err
     if HOST_DATA_SOURCE is None:
         cli = docker_client()
         if DATA_DIR == LEGACY_DATA_DIR:
             HOST_DATA_SOURCE = docker_self_data_source(cli, "/data")
         else:
             HOST_DATA_SOURCE = docker_self_data_source(cli, "/share") / "game_server_manager"
-    root = (HOST_DATA_SOURCE / "servers").resolve()
+    return HOST_DATA_SOURCE
+
+
+def host_runtimes_dir() -> Path:
+    """Return the host path for the shared on-demand game runtime cache (/runtimes)."""
+    (DATA_DIR / "runtimes").mkdir(parents=True, exist_ok=True)
+    base = _resolve_host_data_source().resolve()
+    path = (base / "runtimes").resolve()
+    if not str(path).startswith(f"{base}{os.sep}") or path.parent != base or path.name != "runtimes":
+        raise RuntimeError("Invalid runtime cache path.")
+    return path
+
+
+def host_server_data_dir(server_id: str) -> Path:
+    try:
+        safe_server_id = str(uuid.UUID(server_id))
+    except (ValueError, TypeError, AttributeError) as err:
+        raise RuntimeError("Invalid server data path.") from err
+    root = (_resolve_host_data_source() / "servers").resolve()
     server_root = (root / safe_server_id).resolve()
     if not str(server_root).startswith(f"{root}{os.sep}") or server_root.parent != root or server_root.name != safe_server_id:
         raise RuntimeError("Invalid server data path.")
@@ -1263,8 +1332,6 @@ def run_container(server_id: str) -> None:
     if not item:
         raise RuntimeError("Server configuration was not found.")
     cli = docker_client()
-    driver = game_driver_for(item)
-    image = driver.image_for(item)
 
     with server_container_lock(server_id):
         item = read_json(config_path(server_id))
@@ -1275,45 +1342,26 @@ def run_container(server_id: str) -> None:
             item["job_state"] = "force-stopped" if item.get("force_stopped") else "stopped"
             write_json(config_path(server_id), item)
             return
+        image = MANAGER_IMAGE or ensure_manager_image(cli)
         try:
             existing = get_container(server_id)
-            if existing.status == "running":
+            existing_image = str(existing.attrs.get("Config", {}).get("Image") or "").strip()
+            if existing.status == "running" and existing_image == image:
                 return
+            if existing.status == "paused":
+                existing.unpause()
+                existing.reload()
+            if existing.status in {"running", "restarting"}:
+                existing.stop(timeout=120)
             existing.remove(force=True)
         except NotFound:
             pass
-        item["job_state"] = "pulling"
-        write_json(config_path(server_id), item)
-
-    # Image pulls can take a long time. Leave the container action lock free so
-    # Force exit can return immediately; the second check below prevents this
-    # older job from creating a container after the force-exit request.
-    try:
-        cli.images.get(image)
-    except ImageNotFound:
-        cli.images.pull(image)
-    if SHUTTING_DOWN:
-        return
-
-    with server_container_lock(server_id):
-        item = read_json(config_path(server_id))
-        if not item:
-            raise RuntimeError("Server configuration was not found.")
-        if item.get("force_stopped") or item.get("desired_state") != "running":
-            item["desired_state"] = "stopped"
-            item["job_state"] = "force-stopped" if item.get("force_stopped") else "stopped"
-            write_json(config_path(server_id), item)
+        if SHUTTING_DOWN:
             return
-        try:
-            existing = get_container(server_id)
-            if existing.status == "running":
-                return
-            existing.remove(force=True)
-        except NotFound:
-            pass
         item["job_state"] = "starting"
         write_json(config_path(server_id), item)
         data_source = host_server_data_dir(server_id)
+        runtimes_source = host_runtimes_dir()
         driver = game_driver_for(item)
         labels = {
             MANAGER_LABEL: "true",
@@ -1326,9 +1374,13 @@ def run_container(server_id: str) -> None:
         create_options: dict[str, Any] = {
             "image": image,
             "name": driver.container_name(server_id),
+            "entrypoint": driver.entrypoint_for(item),
             "labels": labels,
             "environment": driver.environment_for(item, {**settings(), "curseforge_api_key": current_curseforge_api_key()}),
-            "volumes": {str(data_source): {"bind": "/data", "mode": "rw"}},
+            "volumes": {
+                str(data_source): {"bind": "/data", "mode": "rw"},
+                str(runtimes_source): {"bind": "/runtimes", "mode": "rw"},
+            },
             "restart_policy": {"Name": "unless-stopped"},
             "tty": True,
             "stdin_open": True,
@@ -2354,15 +2406,14 @@ def check_server_updates(server_id: str) -> None:
     except (httpx.HTTPError, ValueError, TypeError) as err:
         check_errors.append(f"Minecraft version check: {str(err)[:160]}")
         LOG.warning("Could not check Mojang version updates for server %s: %s", server_id, err)
-    image = game_driver_for(item).image_for(item)
-    remote_digest = dockerhub_latest_digest(image)
-    try:
-        local = docker_client().images.get(image)
-        local_digests = [str(value).split("@")[-1] for value in (local.attrs.get("RepoDigests") or [])]
-        if remote_digest and local_digests and remote_digest not in local_digests:
-            updates.append({"kind": "server_image"})
-    except (DockerException, ImageNotFound):
-        pass
+    if MANAGER_IMAGE:
+        try:
+            container = get_container(server_id)
+            container_image = str(container.attrs.get("Config", {}).get("Image") or "").strip()
+            if container_image and container_image != MANAGER_IMAGE:
+                updates.append({"kind": "server_image"})
+        except (DockerException, NotFound):
+            pass
     item["updates_available"] = updates
     item["last_update_check"] = time.time()
     item["update_check_error"] = "; ".join(check_errors)[:500]
@@ -2405,8 +2456,6 @@ def apply_server_updates(server_id: str, force: bool = False) -> None:
                             project["download_url"] = hangar_direct_download_url(update["download_url"])
         write_json(config_path(server_id), item)
         stop_container(server_id, remove=True, timeout=120)
-        image = game_driver_for(item).image_for(item)
-        docker_client().images.pull(image)
         latest = read_json(config_path(server_id))
         force_stopped = bool(latest.get("force_stopped"))
         if was_running and not force_stopped:
@@ -3459,7 +3508,9 @@ async def lifespan(app: FastAPI):
     try:
         if cli is None:
             raise RuntimeError("Docker Engine is unavailable or app storage is not mounted.")
+        ensure_manager_image(cli)
         ensure_minecraft_network(cli)
+        migrate_unsupported_containers(cli)
         await start_gateway_relay()
         configs = all_configs()
         cleanup_stale_gateways({str(item["id"]) for item in configs})

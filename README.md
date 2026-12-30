@@ -2,7 +2,7 @@
 
 Game Server Manager adds a Home Assistant dashboard for creating and managing game servers. Minecraft Java, Bedrock, and cross-play are available now; Worms Armageddon appears as a work-in-progress option and cannot be created yet.
 
-Java servers run in their own [itzg/minecraft-server](https://docker-minecraft-server.readthedocs.io/en/latest/) container. Bedrock servers run in [itzg/minecraft-bedrock-server](https://github.com/itzg/docker-minecraft-bedrock-server). Each server has persistent world data.
+Every game server runs in its own isolated container using this Home Assistant app's own Docker image (avoiding Home Assistant Supervisor's unsupported software warning for external container images). Each game downloads and caches its runtime on demand under `/share/game_server_manager/runtimes/` only when a server for that game is started, keeping the base app lean and game-agnostic while preserving persistent world data per server.
 
 ## Features
 
